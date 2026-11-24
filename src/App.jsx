@@ -61,12 +61,19 @@ const readDimensions = (url, setter) => {
   image.src = url
 }
 
+const toSecureUrl = (value) =>
+  typeof value === 'string' ? value.replace(/^http:\/\//i, 'https://') : value
+
 const loadHistory = () => {
   try {
     const stored = localStorage.getItem(HISTORY_KEY)
     if (!stored) return []
     const parsed = JSON.parse(stored)
-    return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item.resultUrl === 'string') : []
+    return Array.isArray(parsed)
+      ? parsed
+          .filter((item) => item && typeof item.resultUrl === 'string')
+          .map((item) => ({ ...item, resultUrl: toSecureUrl(item.resultUrl) }))
+      : []
   } catch {
     return []
   }
@@ -209,8 +216,8 @@ function App() {
           const payload = JSON.parse(await request.response.text())
           const imageSource = payload.url || payload.image || payload.data || payload.result
           if (typeof imageSource !== 'string') throw new Error('Invalid response')
-          remoteSource = imageSource
-          outputBlob = await fetch(imageSource).then((response) => response.blob())
+          remoteSource = toSecureUrl(imageSource)
+          outputBlob = await fetch(remoteSource).then((response) => response.blob())
         } catch {
           setStatus('error')
           setError('The processing service returned an unexpected response. Please check the n8n workflow output.')
