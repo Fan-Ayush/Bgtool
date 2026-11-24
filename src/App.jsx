@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   Check,
@@ -7,6 +7,7 @@ import {
   CircleHelp,
   CloudUpload,
   Download,
+  History,
   Image as ImageIcon,
   Layers3,
   LockKeyhole,
@@ -16,6 +17,7 @@ import {
   ScanLine,
   ShieldCheck,
   Sparkles,
+  Trash2,
   WandSparkles,
   X,
   Zap,
@@ -24,6 +26,9 @@ import './App.css'
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024
 const ACCEPTED_TYPES = ['image/png', 'image/jpeg', 'image/webp']
+const WEBHOOK_URL = 'https://ayushnath17.app.n8n.cloud/webhook/Remove%20background'
+const HISTORY_KEY = 'bgtool-history'
+const HISTORY_LIMIT = 24
 
 const features = [
   { icon: WandSparkles, title: 'One-click cutouts', description: 'Clean, accurate background removal without the usual editing busywork.' },
@@ -50,6 +55,26 @@ const faqs = [
   { question: 'How long does processing take?', answer: 'Most images should return in a few seconds, depending on the image size and the AI provider connected to the processing workflow.' },
 ]
 
+const readDimensions = (url, setter) => {
+  const image = new Image()
+  image.onload = () => setter({ width: image.naturalWidth, height: image.naturalHeight })
+  image.src = url
+}
+
+const loadHistory = () => {
+  try {
+    const stored = localStorage.getItem(HISTORY_KEY)
+    if (!stored) return []
+    const parsed = JSON.parse(stored)
+    return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item.resultUrl === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+const formatTimestamp = (value) =>
+  new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))
+
 function App() {
   const [file, setFile] = useState(null)
   const [previewUrl, setPreviewUrl] = useState('')
@@ -63,6 +88,8 @@ function App() {
   const [comparePosition, setComparePosition] = useState(50)
   const [openFaq, setOpenFaq] = useState(0)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState('editor')
+  const [history, setHistory] = useState(loadHistory)
   const inputRef = useRef(null)
 
   useEffect(() => {
@@ -77,13 +104,17 @@ function App() {
     }
   }, [resultUrl])
 
-  const readDimensions = (url, setter) => {
-    const image = new Image()
-    image.onload = () => setter({ width: image.naturalWidth, height: image.naturalHeight })
-    image.src = url
-  }
+  useEffect(() => {
+    try {
+      const persistable = history.filter((item) => item.resultUrl.startsWith('http'))
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(persistable))
+    } catch {
+      // Storage can be unavailable (private mode) or full; history stays in memory.
+    }
+  }, [history])
 
-  const selectFile = (nextFile) => {
+  const selectFile = useCallback((nextFile) => {
+    setActiveTab('editor')
     setError('')
     setResultUrl('')
     setResultDimensions(null)
@@ -104,7 +135,23 @@ function App() {
     setFile(nextFile)
     setPreviewUrl(nextPreviewUrl)
     readDimensions(nextPreviewUrl, setDimensions)
-  }
+  }, [])
+
+  useEffect(() => {
+    const handlePaste = (event) => {
+      const items = event.clipboardData?.items
+      if (!items?.length) return
+      const imageItem = Array.from(items).find((item) => item.type.startsWith('image/'))
+      if (!imageItem) return
+      const pastedFile = imageItem.getAsFile()
+      if (!pastedFile) return
+      event.preventDefault()
+      selectFile(pastedFile)
+    }
+
+    window.addEventListener('paste', handlePaste)
+    return () => window.removeEventListener('paste', handlePaste)
+  }, [selectFile])
 
   const handleFileChange = (event) => {
     const nextFile = event.target.files?.[0]
@@ -132,22 +179,15 @@ function App() {
 
   const requestRemoval = () => {
     if (!file) return
-    const webhookUrl = import.meta.env.VITE_N8N_WEBHOOK_URL
-    if (!webhookUrl) {
-      setStatus('error')
-      setError('Your n8n webhook is not connected yet. Add VITE_N8N_WEBHOOK_URL to enable live background removal.')
-      return
-    }
 
     setError('')
     setStatus('uploading')
     setProgress(0)
 
-    const formData = new FormData()
-    formData.append('file', file)
     const request = new XMLHttpRequest()
-    request.open('POST', webhookUrl)
+    request.open('POST', WEBHOOK_URL)
     request.responseType = 'blob'
+    request.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) setProgress(Math.round((event.loaded / event.total) * 100))
     }
@@ -162,13 +202,15 @@ function App() {
       setProgress(100)
       const responseType = request.getResponseHeader('content-type') || ''
       let outputBlob = request.response
+      let remoteSource = ''
 
       if (responseType.includes('application/json')) {
         try {
           const payload = JSON.parse(await request.response.text())
-          const dataUrl = payload.image || payload.data || payload.result
-          if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) throw new Error('Invalid response')
-          outputBlob = await fetch(dataUrl).then((response) => response.blob())
+          const imageSource = payload.url || payload.image || payload.data || payload.result
+          if (typeof imageSource !== 'string') throw new Error('Invalid response')
+          remoteSource = imageSource
+          outputBlob = await fetch(imageSource).then((response) => response.blob())
         } catch {
           setStatus('error')
           setError('The processing service returned an unexpected response. Please check the n8n workflow output.')
@@ -186,23 +228,54 @@ function App() {
       setResultUrl(nextResultUrl)
       readDimensions(nextResultUrl, setResultDimensions)
       setStatus('success')
+      setHistory((current) =>
+        [
+          {
+            id: `${Date.now()}`,
+            name: file.name || 'bgtool-cutout',
+            resultUrl: remoteSource || nextResultUrl,
+            createdAt: Date.now(),
+          },
+          ...current,
+        ].slice(0, HISTORY_LIMIT),
+      )
     }
     request.onerror = () => {
       setStatus('error')
       setError('The processing service could not be reached. Check the webhook connection and try again.')
     }
-    request.send(formData)
+    request.send(file)
+  }
+
+  const saveImage = async (url, fileName) => {
+    try {
+      const blob = await fetch(url).then((response) => response.blob())
+      const objectUrl = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = fileName
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(objectUrl)
+    } catch {
+      window.open(url, '_blank', 'noopener')
+    }
   }
 
   const downloadResult = () => {
     if (!resultUrl) return
     const baseName = file?.name?.replace(/\.[^/.]+$/, '') || 'bgtool-cutout'
-    const link = document.createElement('a')
-    link.href = resultUrl
-    link.download = `${baseName}-no-background.png`
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
+    saveImage(resultUrl, `${baseName}-no-background.png`)
+  }
+
+  const downloadHistoryItem = (item) => {
+    const baseName = item.name.replace(/\.[^/.]+$/, '') || 'bgtool-cutout'
+    saveImage(item.resultUrl, `${baseName}-no-background.png`)
+  }
+
+  const clearHistory = () => {
+    setHistory([])
   }
 
   const scrollToWorkspace = () => {
@@ -276,7 +349,42 @@ function App() {
           <div className="container">
             <div className="section-heading workspace-heading"><div><div className="eyebrow">The workspace</div><h2>Your fastest path to a <span>clean cutout.</span></h2></div><p>No layers, no masks, no learning curve. Just upload, remove, and move on.</p></div>
             <div className="workspace-card">
-              <div className="workspace-toolbar"><div className="toolbar-title"><span className="toolbar-pulse" /> Background remover</div><div className="toolbar-meta"><ShieldCheck size={15} /> Private workspace</div></div>
+              <div className="workspace-toolbar">
+                <div className="toolbar-left">
+                  <div className="toolbar-title"><span className="toolbar-pulse" /> Background remover</div>
+                  <div className="toolbar-tabs">
+                    <button className={activeTab === 'editor' ? 'is-active' : ''} onClick={() => setActiveTab('editor')}>Editor</button>
+                    <button className={activeTab === 'history' ? 'is-active' : ''} onClick={() => setActiveTab('history')}><History size={13} /> History{history.length > 0 && <em>{history.length}</em>}</button>
+                  </div>
+                </div>
+                <div className="toolbar-meta"><ShieldCheck size={15} /> Private workspace</div>
+              </div>
+              {activeTab === 'history' && (
+                <div className="history-panel">
+                  {history.length === 0 ? (
+                    <div className="history-empty">
+                      <div className="empty-sparkle"><History size={22} /></div>
+                      <strong>No cutouts yet</strong>
+                      <span>Images you remove backgrounds from will appear here.</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="history-grid">
+                        {history.map((item) => (
+                          <article className="history-card" key={item.id}>
+                            <div className="history-thumb checker-preview"><img src={item.resultUrl} alt={item.name} loading="lazy" /></div>
+                            <div className="history-info"><strong title={item.name}>{item.name}</strong><small>{formatTimestamp(item.createdAt)}</small></div>
+                            <div className="history-card-actions"><button className="button button-quiet" onClick={() => downloadHistoryItem(item)}><Download size={14} /> Save PNG</button></div>
+                          </article>
+                        ))}
+                      </div>
+                      <div className="history-footer"><span>{history.length} cutout{history.length === 1 ? '' : 's'} in this workspace</span><button className="text-button" onClick={clearHistory}><Trash2 size={13} /> Clear history</button></div>
+                    </>
+                  )}
+                </div>
+              )}
+              {activeTab === 'editor' && (
+                <>
               {!file ? (
                 <div className={`drop-zone ${isDragging ? 'is-dragging' : ''}`} onDragOver={(event) => { event.preventDefault(); setIsDragging(true) }} onDragLeave={() => setIsDragging(false)} onDrop={handleDrop} onClick={() => inputRef.current?.click()}>
                   <input ref={inputRef} type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={handleFileChange} />
@@ -306,6 +414,8 @@ function App() {
               {file && (status === 'uploading' || status === 'processing') && <div className="progress-wrap"><div className="progress-label"><span>{status === 'uploading' ? 'Sending image securely...' : 'AI is finding the cleanest edge...'}</span><strong>{status === 'uploading' ? `${progress}%` : 'Working'}</strong></div><div className="progress-track"><span style={{ width: status === 'processing' ? '92%' : `${progress}%` }} /></div></div>}
               {error && <div className="error-message"><CircleHelp size={16} /> {error}</div>}
               {!file && <div className="workspace-footnote"><LockKeyhole size={14} /> Your image is only used for processing and is never added to a public gallery.</div>}
+                </>
+              )}
             </div>
           </div>
         </section>
