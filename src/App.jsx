@@ -6,11 +6,14 @@ import {
   ChevronRight,
   CircleHelp,
   CloudUpload,
+  CreditCard,
   Download,
   History,
   Image as ImageIcon,
   Layers3,
+  LayoutDashboard,
   LockKeyhole,
+  LogOut,
   Menu,
   Play,
   RefreshCw,
@@ -23,6 +26,12 @@ import {
   Zap,
 } from 'lucide-react'
 import './App.css'
+import AuthModal from './components/AuthModal'
+import CheckoutModal from './components/CheckoutModal'
+import Dashboard from './components/Dashboard'
+import { createUpload } from './lib/activity'
+import { downloadImage } from './lib/download'
+import { supabase } from './lib/supabase'
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024
 const ACCEPTED_TYPES = ['image/png', 'image/jpeg', 'image/webp']
@@ -55,11 +64,50 @@ const faqs = [
   { question: 'How long does processing take?', answer: 'Most images should return in a few seconds, depending on the image size and the AI provider connected to the processing workflow.' },
 ]
 
+const plans = [
+  {
+    name: 'Free',
+    price: '₹0',
+    cadence: 'forever',
+    description: 'Everything you need to start removing backgrounds today.',
+    amount: 0,
+    cta: 'Start for free',
+    perks: ['Single-image cutouts', 'PNG, JPG, JPEG, and WEBP up to 10 MB', 'Transparent PNG downloads', 'Cutout history in your browser'],
+  },
+  {
+    name: 'Pro',
+    price: '₹299',
+    cadence: 'per month',
+    description: 'For creators shipping product and portrait work every week.',
+    amount: 29900,
+    cta: 'Upgrade to Pro',
+    featured: true,
+    perks: ['Everything in Free', 'Priority AI processing queue', 'Larger images up to 25 MB', 'Background replacement', 'Email support'],
+  },
+  {
+    name: 'Business',
+    price: '₹999',
+    cadence: 'per month',
+    description: 'For teams that need volume, seats, and an API.',
+    amount: 99900,
+    cta: 'Upgrade to Business',
+    perks: ['Everything in Pro', '5 team seats', 'API access', 'Custom branding', 'Priority support'],
+  },
+]
+
 const readDimensions = (url, setter) => {
   const image = new Image()
   image.onload = () => setter({ width: image.naturalWidth, height: image.naturalHeight })
   image.src = url
 }
+
+const readImageSize = (url) =>
+  new Promise((resolve) => {
+    const image = new Image()
+    image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight })
+    image.onerror = () => resolve({ width: null, height: null })
+    image.src = url
+  })
 
 const toSecureUrl = (value) =>
   typeof value === 'string' ? value.replace(/^http:\/\//i, 'https://') : value
@@ -97,6 +145,12 @@ function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [activeTab, setActiveTab] = useState('editor')
   const [history, setHistory] = useState(loadHistory)
+  const [user, setUser] = useState(null)
+  const [authMode, setAuthMode] = useState(null)
+  const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const [checkoutPlan, setCheckoutPlan] = useState(null)
+  const [pendingPlan, setPendingPlan] = useState(null)
+  const [route, setRoute] = useState(() => window.location.hash.replace(/^#\/?/, ''))
   const inputRef = useRef(null)
 
   useEffect(() => {
@@ -119,6 +173,36 @@ function App() {
       // Storage can be unavailable (private mode) or full; history stays in memory.
     }
   }, [history])
+
+  useEffect(() => {
+    if (!supabase) return undefined
+
+    let active = true
+    supabase.auth.getSession().then(({ data }) => {
+      if (active) setUser(data.session?.user ?? null)
+    })
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null)
+    })
+
+    return () => {
+      active = false
+      listener.subscription.unsubscribe()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!user || !pendingPlan) return
+    setCheckoutPlan(pendingPlan)
+    setPendingPlan(null)
+  }, [user, pendingPlan])
+
+  useEffect(() => {
+    const handleHashChange = () => setRoute(window.location.hash.replace(/^#\/?/, ''))
+    window.addEventListener('hashchange', handleHashChange)
+    return () => window.removeEventListener('hashchange', handleHashChange)
+  }, [])
 
   const selectFile = useCallback((nextFile) => {
     setActiveTab('editor')
@@ -246,6 +330,21 @@ function App() {
           ...current,
         ].slice(0, HISTORY_LIMIT),
       )
+
+      if (user && remoteSource) {
+        const size = await readImageSize(nextResultUrl)
+        createUpload({
+          user_id: user.id,
+          file_name: file.name || 'bgtool-cutout.png',
+          result_url: remoteSource,
+          file_size: file.size,
+          width: size.width,
+          height: size.height,
+          status: 'success',
+        }).catch(() => {
+          // Saving activity is best-effort; the workspace result is already shown.
+        })
+      }
     }
     request.onerror = () => {
       setStatus('error')
@@ -254,31 +353,15 @@ function App() {
     request.send(file)
   }
 
-  const saveImage = async (url, fileName) => {
-    try {
-      const blob = await fetch(url).then((response) => response.blob())
-      const objectUrl = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = objectUrl
-      link.download = fileName
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      URL.revokeObjectURL(objectUrl)
-    } catch {
-      window.open(url, '_blank', 'noopener')
-    }
-  }
-
   const downloadResult = () => {
     if (!resultUrl) return
     const baseName = file?.name?.replace(/\.[^/.]+$/, '') || 'bgtool-cutout'
-    saveImage(resultUrl, `${baseName}-no-background.png`)
+    downloadImage(resultUrl, `${baseName}-no-background.png`)
   }
 
   const downloadHistoryItem = (item) => {
     const baseName = item.name.replace(/\.[^/.]+$/, '') || 'bgtool-cutout'
-    saveImage(item.resultUrl, `${baseName}-no-background.png`)
+    downloadImage(item.resultUrl, `${baseName}-no-background.png`)
   }
 
   const clearHistory = () => {
@@ -288,6 +371,85 @@ function App() {
   const scrollToWorkspace = () => {
     document.getElementById('workspace')?.scrollIntoView({ behavior: 'smooth' })
     setMobileMenuOpen(false)
+  }
+
+  const openAuth = (nextMode) => {
+    setAuthMode(nextMode)
+    setMobileMenuOpen(false)
+    setUserMenuOpen(false)
+  }
+
+  const closeAuth = () => {
+    setAuthMode(null)
+    setPendingPlan(null)
+  }
+
+  const signOut = async () => {
+    setUserMenuOpen(false)
+    setMobileMenuOpen(false)
+    if (supabase) await supabase.auth.signOut()
+  }
+
+  const goToDashboard = () => {
+    setUserMenuOpen(false)
+    setMobileMenuOpen(false)
+    window.location.hash = '/dashboard'
+  }
+
+  const handlePlanAction = (plan) => {
+    if (plan.amount === 0) {
+      if (user) scrollToWorkspace()
+      else openAuth('signup')
+      return
+    }
+
+    if (!user) {
+      setPendingPlan(plan)
+      openAuth('signup')
+      return
+    }
+
+    setCheckoutPlan(plan)
+  }
+
+  const isDashboard = route.startsWith('dashboard')
+  const dashboardSection = route.split('/')[1] || 'overview'
+
+  if (isDashboard) {
+    if (!user) {
+      return (
+        <div className="app-shell">
+          <div className="ambient ambient-one" />
+          <div className="ambient ambient-two" />
+          <div className="dashboard-gate">
+            <div className="modal-card">
+              <div className="modal-head">
+                <div>
+                  <div className="eyebrow">Members area</div>
+                  <h2>Sign in to your dashboard</h2>
+                </div>
+              </div>
+              <p className="modal-lede">Your dashboard tracks every background you remove. Sign in or create a free account to see your uploads, history, and settings.</p>
+              <div className="gate-actions">
+                <button className="button button-gradient" onClick={() => openAuth('signin')}>Sign in <ArrowUpRight size={16} /></button>
+                <button className="button button-outline" onClick={() => openAuth('signup')}>Create free account</button>
+                <button className="text-button" onClick={() => { window.location.hash = 'top' }}>Back to site</button>
+              </div>
+            </div>
+          </div>
+          {authMode && (
+            <AuthModal
+              mode={authMode}
+              notice=""
+              onClose={closeAuth}
+              onModeChange={setAuthMode}
+            />
+          )}
+        </div>
+      )
+    }
+
+    return <Dashboard user={user} section={dashboardSection} onSignOut={signOut} />
   }
 
   return (
@@ -305,11 +467,45 @@ function App() {
             <a href="#how-it-works" onClick={() => setMobileMenuOpen(false)}>How it works</a>
             <a href="#pricing" onClick={() => setMobileMenuOpen(false)}>Pricing</a>
             <a href="#about" onClick={() => setMobileMenuOpen(false)}>About</a>
-            <button className="mobile-nav-cta" onClick={scrollToWorkspace}>Get started <ArrowUpRight size={16} /></button>
+            {user && (
+              <a className="nav-dashboard" href="#/dashboard" onClick={() => setMobileMenuOpen(false)}>
+                <LayoutDashboard size={14} /> Dashboard
+              </a>
+            )}
+            {user ? (
+              <>
+                <span className="mobile-nav-account">{user.email}</span>
+                <button className="mobile-nav-cta" onClick={signOut}>Sign out <LogOut size={16} /></button>
+              </>
+            ) : (
+              <>
+                <button className="mobile-nav-link" onClick={() => openAuth('signin')}>Sign in</button>
+                <button className="mobile-nav-cta" onClick={() => openAuth('signup')}>Start for free <ArrowUpRight size={16} /></button>
+              </>
+            )}
           </nav>
           <div className="nav-actions">
-            <button className="text-button" onClick={() => setOpenFaq(0)}>Log in</button>
-            <button className="button button-small button-gradient" onClick={scrollToWorkspace}>Get started <ArrowUpRight size={16} /></button>
+            {user ? (
+              <div className="user-menu">
+                <button className="user-chip" onClick={() => setUserMenuOpen(!userMenuOpen)} aria-haspopup="menu" aria-expanded={userMenuOpen}>
+                  <span className="user-avatar">{user.email.charAt(0).toUpperCase()}</span>
+                  <span className="user-email">{user.email}</span>
+                  <ChevronDown size={14} />
+                </button>
+                {userMenuOpen && (
+                  <div className="user-dropdown" role="menu">
+                    <div className="user-dropdown-head"><strong>{user.email}</strong><small>Signed in</small></div>
+                    <button role="menuitem" onClick={goToDashboard}><LayoutDashboard size={14} /> Dashboard</button>
+                    <button role="menuitem" onClick={signOut}><LogOut size={14} /> Sign out</button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <button className="text-button" onClick={() => openAuth('signin')}>Sign in</button>
+                <button className="button button-small button-gradient" onClick={() => openAuth('signup')}>Start for free <ArrowUpRight size={16} /></button>
+              </>
+            )}
             <button className="menu-button" onClick={() => setMobileMenuOpen(!mobileMenuOpen)} aria-label="Toggle navigation">
               {mobileMenuOpen ? <X size={22} /> : <Menu size={22} />}
             </button>
@@ -440,7 +636,34 @@ function App() {
         </section>
 
         <section className="pricing-section" id="pricing">
-          <div className="container free-section-card"><div className="section-heading centered-heading"><div className="eyebrow">Free to use</div><h2>Clean cutouts.<br /><span>No paywall.</span></h2><p>BgTool keeps the core workflow simple and free. Upload an image, remove the background, and download your transparent PNG.</p><button className="button button-gradient" onClick={scrollToWorkspace}>Start creating <ArrowUpRight size={16} /></button></div></div>
+          <div className="container">
+            <div className="section-heading centered-heading">
+              <div className="eyebrow">Pricing</div>
+              <h2>Start free.<br /><span>Upgrade when you scale.</span></h2>
+              <p>Core background removal stays free forever. Paid plans add priority processing, bigger images, and team seats.</p>
+            </div>
+            <div className="pricing-grid">
+              {plans.map((plan) => (
+                <article className={`price-card ${plan.featured ? 'is-featured' : ''}`} key={plan.name}>
+                  {plan.featured && <span className="popular-pill">Most popular</span>}
+                  <div className="price-top">
+                    <span>{plan.name}</span>
+                    <span className="price-icon">{plan.featured ? <Sparkles size={14} /> : <Zap size={14} />}</span>
+                  </div>
+                  <div className="price-value">{plan.price}<small>{plan.cadence}</small></div>
+                  <p>{plan.description}</p>
+                  <div className="price-divider" />
+                  <ul>
+                    {plan.perks.map((perk) => <li key={perk}><Check size={14} /> {perk}</li>)}
+                  </ul>
+                  <button className={`button ${plan.featured ? 'button-gradient' : 'button-outline'}`} onClick={() => handlePlanAction(plan)}>
+                    {plan.amount === 0 && user ? 'Go to workspace' : plan.cta} <ArrowUpRight size={16} />
+                  </button>
+                </article>
+              ))}
+            </div>
+            <div className="pricing-note"><CreditCard size={13} /> Paid plans use Razorpay checkout. Card details never touch BgTool servers.</div>
+          </div>
         </section>
 
         <section className="faq-section">
@@ -449,6 +672,17 @@ function App() {
       </main>
 
       <footer className="site-footer"><div className="container"><div className="footer-main"><div className="footer-brand"><a className="brand" href="#top"><img src="/BgTool_logo.png" alt="BgTool" /><span>BgTool</span></a><p>Beautifully simple background removal for everything you are making next.</p><div className="footer-socials"><a href="#top" aria-label="Instagram">ig</a><a href="#top" aria-label="Dribbble">dr</a><a href="#top" aria-label="X">x</a></div></div><div className="footer-links"><div><strong>Product</strong><a href="#features">Features</a><a href="#how-it-works">How it works</a><a href="#pricing">Free plan</a><a href="#workspace">Workspace</a></div><div><strong>Company</strong><a href="#about">About us</a><a href="#top">Contact</a><a href="#top">Privacy</a><a href="#top">Terms</a></div></div><div className="footer-cta"><span>Ready to make<br /><em>something good?</em></span><button className="button button-gradient" onClick={scrollToWorkspace}>Get started <ArrowUpRight size={17} /></button></div></div><div className="footer-bottom"><span>© 2024 BgTool. Built for better ideas.</span><span>Upload. Remove. Download.</span></div></div></footer>
+      {authMode && (
+        <AuthModal
+          mode={authMode}
+          notice={pendingPlan ? `Create an account to continue upgrading to ${pendingPlan.name}.` : ''}
+          onClose={closeAuth}
+          onModeChange={setAuthMode}
+        />
+      )}
+      {checkoutPlan && (
+        <CheckoutModal plan={checkoutPlan} user={user} onClose={() => setCheckoutPlan(null)} />
+      )}
     </div>
   )
 }
